@@ -1,0 +1,1176 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>🍅 番茄钟 - Pomodoro Timer</title>
+
+<!--
+  ============================================================
+  整体架构说明
+  ============================================================
+  这是一个纯前端桌面番茄钟应用，由三部分组成：
+    1. CSS 样式（深色主题，深蓝底色 + 红/蓝/紫三色区分模式）
+    2. HTML 结构（模式切换 → 环形计时器 → 控制按钮 → 会话点 → 设置面板）
+    3. JavaScript 逻辑（状态管理 → 计时核心 → 会话流程 → 音频/通知 → 事件绑定）
+
+  核心设计思路：
+    - 全局只有一个 STATE 对象，所有状态集中管理
+    - 计时使用 setInterval 每秒 tick 一次
+    - 进度环用 SVG stroke-dasharray/dashoffset 实现（而非 canvas）
+    - 三种模式自动切换：专注 → 短休息/长休息 → 专注 → ...
+    - 音频用 Web Audio API 合成（无需外部音频文件）
+    - 通知用浏览器 Notification API（需用户授权）
+  ============================================================
+-->
+
+<style>
+  /*
+   * ========== CSS 变量（设计系统） ==========
+   * 使用 CSS 自定义属性统一管理所有颜色，方便换肤
+   */
+  :root {
+    --bg: #1a1a2e;            /* 页面背景色——深蓝黑 */
+    --card: #16213e;          /* 卡片/面板背景色——比背景稍亮 */
+    --work: #e94560;          /* 专注模式主题色——醒目红色 */
+    --short-break: #0f3460;   /* 短休息主题色——沉稳蓝色 */
+    --long-break: #533483;    /* 长休息主题色——放松紫色 */
+    --text: #eee;             /* 主文字色——浅灰白 */
+    --sub: #a0a0b8;           /* 辅助文字色——低对比度灰 */
+    --ring-bg: #2a2a4a;       /* 进度环底色（未走完的部分） */
+    --btn-bg: #2a2a4a;        /* 按钮背景色 */
+    --btn-hover: #3a3a5a;     /* 按钮悬停高亮 */
+  }
+
+  /* 全局重置：清除浏览器默认边距，统一盒模型 */
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  /*
+   * body: 全屏居中布局
+   * - flex + min-height: 100vh 保证垂直居中
+   * - user-select: none 禁止文字选中（模拟原生 app 体验）
+   */
+  body {
+    font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    user-select: none;
+    -webkit-user-select: none;  /* Safari 兼容 */
+  }
+
+  /*
+   * .container: 主内容容器
+   * - flexbox 纵向排列，gap 控制各区块间距
+   */
+  .container {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 32px;
+    padding: 24px;
+  }
+
+  /* ========== 模式切换标签栏 ========== */
+  /*
+   * .mode-tabs: 胶囊型标签容器
+   * - border-radius: 40px 形成全圆角胶囊外形
+   * - 内边距 5px 给内部激活标签留出"浮动"空间
+   */
+  .mode-tabs {
+    display: flex;
+    gap: 4px;
+    background: var(--card);
+    border-radius: 40px;
+    padding: 5px;
+  }
+
+  /*
+   * .mode-tab: 单个模式标签按钮
+   * - 默认透明背景，只有文字颜色变化
+   * - 激活时通过 .active.work / .active.short-break / .active.long-break 上色
+   */
+  .mode-tab {
+    padding: 10px 22px;
+    border-radius: 35px;
+    border: none;
+    background: transparent;
+    color: var(--sub);
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 600;
+    transition: all 0.3s ease;
+    white-space: nowrap;
+    letter-spacing: 0.3px;
+  }
+
+  /* 激活 + 颜色组合选择器：激活的标签按模式显示不同背景色 */
+  .mode-tab.active.work { background: var(--work); color: #fff; }
+  .mode-tab.active.short-break { background: var(--short-break); color: #fff; }
+  .mode-tab.active.long-break { background: var(--long-break); color: #fff; }
+  .mode-tab:hover:not(.active) { color: #ccc; background: rgba(255,255,255,0.05); }
+
+  /* ========== 环形计时器 ========== */
+  /*
+   * 原理说明：
+   *   我们用 SVG <circle> 画圆，利用 stroke-dasharray 和 stroke-dashoffset
+   *   来控制"已走过"和"剩余"的弧长比例。
+   *
+   *   - stroke-dasharray="879.65" 是圆的周长 (2π × 140 ≈ 879.65)
+   *     它把圆周切成一段一段的虚线，每段长度 = 周长
+   *   - stroke-dashoffset 控制这段虚线从起点偏移多少
+   *     offset = 0 → 完整圆环可见
+   *     offset = 周长 → 圆环完全隐藏（对应 timeLeft=0）
+   *
+   *   计时器从 12 点方向开始倒数：
+   *   - transform: rotate(-90deg) 把 SVG 起点（3 点方向）旋转到 12 点
+   *   - 随着 timeLeft 减少，offset 从 0 逐渐增大到 周长
+   *   - 视觉上圆环从顶部顺时针消失
+   */
+  .timer-wrapper {
+    position: relative;        /* 让内部的 timer-display 可以绝对定位在圆心 */
+    width: 300px;
+    height: 300px;
+  }
+
+  .timer-ring {
+    transform: rotate(-90deg); /* 起点从 3 点旋转到 12 点 */
+    width: 300px;
+    height: 300px;
+  }
+
+  /* 环形背景（底层灰色轨道） */
+  .ring-bg {
+    fill: none;                /* SVG 圆形默认会填充，设为 none 只保留描边 */
+    stroke: var(--ring-bg);
+    stroke-width: 8;
+  }
+
+  /* 环形进度条（上层彩色弧线） */
+  .ring-progress {
+    fill: none;
+    stroke: var(--work);       /* 默认红色（专注模式） */
+    stroke-width: 8;
+    stroke-linecap: round;     /* 圆弧端点圆形，更美观 */
+    /*
+     * transition 是实现"平滑倒数动画"的关键：
+     * - stroke-dashoffset 每秒变化时，CSS transition 自动插值
+     *   使其在 1 秒内平滑过渡，而不是瞬间跳变
+     */
+    transition: stroke-dashoffset 1s linear, stroke 0.4s ease;
+  }
+
+  /* 不同模式下进度环颜色切换 */
+  .ring-progress.short-break { stroke: var(--short-break); }
+  .ring-progress.long-break { stroke: var(--long-break); }
+
+  /*
+   * .timer-display: 绝对定位在环形计时器正中心
+   * - top/left 50% + translate(-50%, -50%) 是经典居中技巧
+   */
+  .timer-display {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+  }
+
+  /*
+   * 时间数字样式
+   * - font-variant-numeric: tabular-nums 让数字等宽，变化时不会晃动
+   * - 等宽字体优先列表确保不同数字占位一致
+   */
+  .time {
+    font-size: 72px;
+    font-weight: 300;                      /* 细字体，现代感 */
+    letter-spacing: 2px;
+    font-variant-numeric: tabular-nums;    /* 等宽数字，防止跳动 */
+    font-family: 'SF Mono', 'Cascadia Code', 'Consolas', 'Microsoft YaHei', monospace;
+  }
+
+  .status-label {
+    font-size: 13px;
+    color: var(--sub);
+    letter-spacing: 2px;
+    text-transform: uppercase;
+  }
+
+  /* ========== 控制按钮区 ========== */
+  .controls {
+    display: flex;
+    gap: 16px;
+    align-items: center;
+  }
+
+  /* 通用圆形按钮（重置、跳过） */
+  .btn {
+    width: 56px;
+    height: 56px;
+    border-radius: 50%;
+    border: 2px solid var(--ring-bg);
+    background: var(--btn-bg);
+    color: var(--text);
+    cursor: pointer;
+    font-size: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: all 0.2s ease;
+    position: relative;
+  }
+
+  .btn:hover { background: var(--btn-hover); border-color: #555; }
+  .btn:active { transform: scale(0.95); }   /* 按下时微缩，触觉反馈感 */
+
+  /* 主按钮（开始/暂停）——比两侧按钮更大更醒目 */
+  .btn-start {
+    width: 72px;
+    height: 72px;
+    font-size: 28px;
+    border: none;              /* 无边框，纯色填充 */
+  }
+
+  /* 主按钮颜色随模式变化 */
+  .btn-start.work { background: var(--work); }
+  .btn-start.short-break { background: var(--short-break); }
+  .btn-start.long-break { background: var(--long-break); }
+  .btn-start:hover { filter: brightness(1.15); }  /* 悬停提亮，比改背景色更自然 */
+
+  /* 按钮内的图标文字不响应鼠标事件，避免事件目标混乱 */
+  .btn-icon { pointer-events: none; }
+
+  /* ========== 会话进度指示器（四个小圆点） ========== */
+  .sessions {
+    display: flex;
+    gap: 10px;
+  }
+
+  /*
+   * 每个圆点代表一个番茄循环中的一次专注：
+   * - 默认灰色（未完成）
+   * - .completed 红色实心（已完成）
+   * - .current 红色空心 + 放大（正在进行）
+   */
+  .session-dot {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--ring-bg);       /* 默认灰色 */
+    transition: all 0.3s ease;
+  }
+
+  .session-dot.completed { background: var(--work); }  /* 完成 → 红色填充 */
+  .session-dot.current {
+    background: transparent;          /* 当前 → 空心 */
+    border: 2px solid var(--work);    /* 红色边框 */
+    transform: scale(1.3);            /* 稍大一圈 */
+  }
+
+  /* ========== 设置面板 ========== */
+  /*
+   * 设置图标按钮
+   * - 点击后添加 .open 类，旋转 60° 作为"打开"视觉暗示
+   */
+  .settings-toggle {
+    background: none;
+    border: none;
+    color: var(--sub);
+    cursor: pointer;
+    font-size: 22px;
+    padding: 8px;
+    transition: color 0.2s, transform 0.3s;
+  }
+  .settings-toggle:hover { color: #fff; }
+  .settings-toggle.open { transform: rotate(60deg); }
+
+  /*
+   * 设置面板折叠/展开动画原理：
+   * - 默认：opacity: 0 + max-height: 0 + overflow: hidden → 完全不可见
+   * - .open：opacity: 1 + max-height: 300px → 淡入 + 向下展开
+   * - transition 同时在两个属性上做动画，比 display:none 切换更流畅
+   */
+  .settings-panel {
+    background: var(--card);
+    border-radius: 16px;
+    padding: 20px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    width: 280px;
+    opacity: 0;
+    max-height: 0;
+    overflow: hidden;
+    transition: all 0.35s ease;
+  }
+
+  .settings-panel.open {
+    opacity: 1;
+    max-height: 300px;         /* 足够容纳所有设置项 */
+  }
+
+  .setting-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .setting-row label {
+    font-size: 13px;
+    color: var(--sub);
+  }
+
+  .setting-row input {
+    width: 64px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    border: 1px solid #444;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 14px;
+    text-align: center;
+    outline: none;
+    font-family: inherit;
+  }
+
+  .setting-row input:focus { border-color: var(--work); }  /* 获取焦点时高亮边框 */
+
+  /* ========== 通知权限提示 ========== */
+  .notify-hint {
+    font-size: 12px;
+    color: var(--sub);
+    text-align: center;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    opacity: 0.6;
+    transition: opacity 0.2s;
+  }
+  .notify-hint:hover { opacity: 1; }
+
+  /* ========== 移动端响应式适配 ========== */
+  /* 屏幕宽度 ≤ 400px 时缩小环形计时器和文字 */
+  @media (max-width: 400px) {
+    .timer-wrapper { width: 240px; height: 240px; }
+    .timer-ring { width: 240px; height: 240px; }
+    .time { font-size: 56px; }
+    .mode-tab { padding: 8px 14px; font-size: 12px; }
+  }
+</style>
+</head>
+<body>
+<div class="container">
+
+  <!-- ========== 模式切换标签栏 ========== -->
+  <!-- 三个按钮通过 data-mode 属性标记对应模式，JS 据此切换 -->
+  <div class="mode-tabs">
+    <button class="mode-tab active work" data-mode="work">🍅 专注</button>
+    <button class="mode-tab short-break" data-mode="short-break">☕ 短休息</button>
+    <button class="mode-tab long-break" data-mode="long-break">🌿 长休息</button>
+  </div>
+
+  <!-- ========== 环形计时器 ========== -->
+  <!--
+    计时器由三层叠加构成：
+    1. SVG 环形背景（灰色底环 ring-bg）
+    2. SVG 环形进度（彩色弧 ring-progress，通过 dashoffset 控制进度）
+    3. 居中数字 + 状态文字（timer-display，绝对定位覆盖在 SVG 上方）
+  -->
+  <div class="timer-wrapper">
+    <!-- SVG viewBox="0 0 300 300" 定义 300×300 的坐标系统 -->
+    <svg class="timer-ring" viewBox="0 0 300 300">
+      <!-- 底层轨道：灰色完整圆环 -->
+      <circle class="ring-bg" cx="150" cy="150" r="140"/>
+      <!--
+        上层进度弧：
+        - cx="150" cy="150" r="140" 圆心在 (150,150)，半径 140
+        - stroke-dasharray="879.65" 是圆周长 2×π×140 ≈ 879.65
+        - stroke-dashoffset 控制弧线偏移量，JS 动态修改此值来更新进度
+          偏移量 = 0 → 完整圆     偏移量 = 周长 → 圆完全消失
+      -->
+      <circle class="ring-progress" id="ring" cx="150" cy="150" r="140"
+              stroke-dasharray="879.65" stroke-dashoffset="0"/>
+    </svg>
+    <!-- 计时器中央的数字显示区，绝对定位覆盖在 SVG 上 -->
+    <div class="timer-display">
+      <div class="time" id="time">25:00</div>
+      <div class="status-label" id="status">专注</div>
+    </div>
+  </div>
+
+  <!-- ========== 控制按钮 ========== -->
+  <div class="controls">
+    <!-- 重置按钮：重新开始当前 session -->
+    <button class="btn" id="btnReset" title="重置">
+      <span class="btn-icon">↺</span>
+    </button>
+
+    <!-- 开始/暂停按钮：最大的主按钮，颜色随模式变化 -->
+    <button class="btn btn-start work" id="btnStart" title="开始">
+      <span class="btn-icon" id="btnIcon">▶</span>
+    </button>
+
+    <!-- 跳过按钮：直接结束当前 session 并切换到下一模式 -->
+    <button class="btn" id="btnSkip" title="跳过">
+      <span class="btn-icon">⏭</span>
+    </button>
+  </div>
+
+  <!-- ========== 会话进度圆点 ========== -->
+  <!--
+    初始显示 4 个点（默认长休息间隔 = 4）。
+    当用户修改"长休息间隔"设置时，JS 会销毁旧点并重新生成对应数量。
+    current CSS 类标记正在进行的那一轮。
+  -->
+  <div class="sessions" id="sessions">
+    <div class="session-dot current"></div>
+    <div class="session-dot"></div>
+    <div class="session-dot"></div>
+    <div class="session-dot"></div>
+  </div>
+
+  <!-- ========== 设置面板 ========== -->
+  <!-- 齿轮按钮，点击展开/折叠设置面板 -->
+  <button class="settings-toggle" id="btnSettings" title="设置">⚙</button>
+
+  <!--
+    设置面板默认折叠（max-height:0 + opacity:0）。
+    点击齿轮按钮后切换 .open 类，触发 CSS transition 展开动画。
+  -->
+  <div class="settings-panel" id="settingsPanel">
+    <div class="setting-row">
+      <label>🍅 专注时长（分）</label>
+      <input type="number" id="workDuration" value="25" min="1" max="120">
+    </div>
+    <div class="setting-row">
+      <label>☕ 短休息（分）</label>
+      <input type="number" id="shortDuration" value="5" min="1" max="60">
+    </div>
+    <div class="setting-row">
+      <label>🌿 长休息（分）</label>
+      <input type="number" id="longDuration" value="15" min="1" max="120">
+    </div>
+    <div class="setting-row">
+      <label>🔁 长休息间隔</label>
+      <!--
+        长休息间隔 = 完成 N 个专注后触发一次长休息（而非短休息）。
+        默认 4，即每 4 轮专注 → 1 次长休息。
+        注意：是"每 N 轮"而非"前 N-1 轮短休息"，所以第 4 轮完成后直接进长休息。
+      -->
+      <input type="number" id="longInterval" value="4" min="2" max="10">
+    </div>
+  </div>
+
+  <!-- 通知权限提示：用户点击后请求浏览器通知权限 -->
+  <div class="notify-hint" id="notifyHint">🔔 点击开启桌面通知</div>
+
+</div>
+
+<script>
+/*
+ * ================================================================
+ *  第一部分：全局状态管理（应用唯一数据源）
+ * ================================================================
+ *  所有可变数据都集中在这个 STATE 对象中，方便追踪和调试。
+ *  任何 UI 变化都是 STATE 改变 → 调用渲染函数刷新的结果。
+ */
+const STATE = {
+  mode: 'work',            // 当前模式：'work' | 'short-break' | 'long-break'
+  running: false,          // 计时器是否正在走动
+  paused: false,           // 是否处于暂停状态（running=false 且时间未重置）
+  timeLeft: 25 * 60,       // 剩余秒数，初始 25 分钟 = 1500 秒
+  totalTime: 25 * 60,      // 当前 session 总秒数，计算进度百分比用
+  completedSessions: 0,    // 本轮循环中已完成的"专注"次数（休息不计入）
+  intervalId: null,        // setInterval 返回的 ID，用于 clearInterval
+  audioCtx: null,          // Web Audio API 的 AudioContext 实例（延迟初始化）
+};
+
+/*
+ * ================================================================
+ *  第二部分：DOM 元素引用缓存
+ * ================================================================
+ *  一次性获取所有 DOM 引用存入 el 对象，
+ *  避免后续每次操作都 document.getElementById。
+ *
+ *  $(id) 是 document.getElementById 的简写别名。
+ */
+const $ = id => document.getElementById(id);
+const el = {
+  time:           $('time'),            // 时间显示元素（如 "25:00"）
+  status:         $('status'),          // 状态标签（"专注"/"短休息"/"长休息"）
+  ring:           $('ring'),            // SVG 进度环（操作 stroke-dashoffset）
+  btnStart:       $('btnStart'),        // 开始/暂停按钮
+  btnIcon:        $('btnIcon'),         // 开始/暂停按钮内的图标文字
+  btnReset:       $('btnReset'),        // 重置按钮
+  btnSkip:        $('btnSkip'),         // 跳过按钮
+  btnSettings:    $('btnSettings'),     // 设置齿轮按钮
+  settingsPanel:  $('settingsPanel'),   // 设置面板容器
+  sessions:       $('sessions'),        // 会话进度圆点容器
+  modeTabs:       document.querySelectorAll('.mode-tab'),  // 三个模式标签按钮
+  workDuration:   $('workDuration'),    // 设置项：专注时长输入框
+  shortDuration:  $('shortDuration'),   // 设置项：短休息时长输入框
+  longDuration:   $('longDuration'),    // 设置项：长休息时长输入框
+  longInterval:   $('longInterval'),    // 设置项：长休息间隔输入框
+  notifyHint:     $('notifyHint'),      // 通知权限提示文字
+};
+
+/*
+ * ================================================================
+ *  第三部分：计时器核心函数
+ * ================================================================
+ */
+
+/*
+ * 圆周长常量：2 × π × 140（半径）= 879.65
+ * 这是 SVG 进度环的 stroke-dasharray 值和最大 dashoffset 值。
+ * 当 offset = 0 时圆环完整；当 offset = CIRCUMFERENCE 时圆环完全消失。
+ * 通过改变 offset 从 0 到 CIRCUMFERENCE，实现"时间减少 → 弧线缩短"的视觉效果。
+ */
+const CIRCUMFERENCE = 2 * Math.PI * 140;
+
+/*
+ * 将秒数格式化为 "MM:SS" 字符串
+ * 例：formatTime(65) → "01:05"
+ * padStart(2, '0') 确保个位数前面补零
+ */
+function formatTime(seconds) {
+  const m = Math.floor(seconds / 60);   // 整除得分钟数
+  const s = seconds % 60;               // 取余得秒数
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+/*
+ * updateDisplay() —— 同步 STATE → 屏幕上的时间数字 + 进度环 + 页面标题
+ *
+ * 核心公式：
+ *   progress = timeLeft / totalTime        // 剩余比例，范围 [0, 1]
+ *   offset   = CIRCUMFERENCE × (1 - progress)  // 偏移量
+ *
+ * 当 timeLeft = totalTime（刚开始）：progress=1 → offset=0 → 完整圆环
+ * 当 timeLeft = 0（结束）：progress=0 → offset=CIRCUMFERENCE → 圆环完全消失
+ *
+ * 页面标题也会实时更新，这样即使切换到其他标签页也能看到剩余时间。
+ */
+function updateDisplay() {
+  // 更新中央数字时间
+  el.time.textContent = formatTime(STATE.timeLeft);
+
+  // 计算并更新 SVG 进度环的偏移量
+  const progress = STATE.timeLeft / STATE.totalTime;
+  const offset = CIRCUMFERENCE * (1 - progress);
+  el.ring.setAttribute('stroke-dashoffset', offset);
+
+  // 更新浏览器标签页标题（切换标签也能看到时间）
+  const icon = STATE.mode === 'work' ? '🍅' : STATE.mode === 'short-break' ? '☕' : '🌿';
+  document.title = `${formatTime(STATE.timeLeft)} - ${icon} 番茄钟`;
+}
+
+/*
+ * setModeRing() —— 更新进度环的 CSS 类以匹配当前模式颜色
+ * 先清除所有颜色类，再添加当前模式对应的类。
+ * 这个函数被 updateModeUI() 调用，作为模式切换 UI 更新的一部分。
+ */
+function setModeRing() {
+  el.ring.classList.remove('work', 'short-break', 'long-break');
+  el.ring.classList.add(STATE.mode);
+}
+
+/*
+ * updateModeUI() —— 模式切换时同步所有相关 UI 元素
+ * 包括：顶部标签栏、状态文字、开始按钮颜色、进度环颜色
+ */
+function updateModeUI() {
+  // 1. 更新模式标签：清除所有激活状态，只给当前模式加 active
+  el.modeTabs.forEach(tab => {
+    tab.classList.remove('active', 'work', 'short-break', 'long-break');
+    if (tab.dataset.mode === STATE.mode) {
+      tab.classList.add('active', STATE.mode);
+    }
+  });
+
+  // 2. 更新状态文字
+  const labels = { work: '专注', 'short-break': '短休息', 'long-break': '长休息' };
+  el.status.textContent = labels[STATE.mode];
+
+  // 3. 更新主按钮颜色
+  el.btnStart.classList.remove('work', 'short-break', 'long-break');
+  el.btnStart.classList.add(STATE.mode);
+
+  // 4. 更新进度环颜色
+  setModeRing();
+}
+
+/*
+ * updateSessionDots() —— 更新底部的会话进度圆点
+ *
+ * 逻辑：
+ *   - 遍历所有圆点，索引 i < completedSessions 的标记为 completed（红色实心）
+ *   - 当前正在进行的这一轮（索引 = completedSessions % dots.length）标记为 current（红色空心）
+ *   - 仅在"专注"或"短休息"模式下显示 current 标记
+ *     （长休息模式下不标记，因为它是一轮循环的终点/新循环的起点）
+ */
+function updateSessionDots() {
+  const dots = el.sessions.querySelectorAll('.session-dot');
+  dots.forEach((dot, i) => {
+    dot.classList.remove('completed', 'current');
+    if (i < STATE.completedSessions) {
+      dot.classList.add('completed');
+    }
+  });
+  const currentIdx = STATE.completedSessions % dots.length;
+  if (STATE.mode === 'work' || STATE.mode === 'short-break') {
+    dots[currentIdx]?.classList.add('current');
+  }
+}
+
+/*
+ * tick() —— 计时器每秒调用的核心函数
+ *
+ * 每秒执行一次（由 setInterval 驱动）：
+ *   1. 如果剩余时间 ≤ 0 → 调用 finishSession() 结束当前 session
+ *   2. 否则 timeLeft 减 1，刷新显示
+ *
+ * 关于进度环更新策略：
+ *   正常情况下，CSS transition: stroke-dashoffset 1s linear 会让进度环
+ *   在 1 秒内平滑过渡到新值，所以 tick 里只需更新 timeLeft 即可。
+ *   但在最后 5 秒时，1 秒的 transition 跟不上视觉节奏，
+ *   所以临时去掉 transition 直接设置 offset，让剩余弧线精确显示。
+ */
+function tick() {
+  if (STATE.timeLeft <= 0) {
+    finishSession();    // 时间到，进入结束流程
+    return;
+  }
+
+  STATE.timeLeft--;
+  updateDisplay();
+
+  // 最后 5 秒：去掉 CSS transition，直接设置精确的 dashoffset
+  // 这样弧线能每秒精确跳变，视觉更清晰
+  if (STATE.timeLeft <= 5) {
+    const progress = STATE.timeLeft / STATE.totalTime;
+    el.ring.style.transition = 'none';
+    el.ring.setAttribute('stroke-dashoffset', CIRCUMFERENCE * (1 - progress));
+  }
+}
+
+/*
+ * startTimer() —— 启动 / 恢复计时
+ *
+ * - 如果已经有 intervalId，说明正在运行，直接返回（防止重复启动）
+ * - 设置 running=true, paused=false
+ * - 恢复 CSS transition（如果之前被 tick 最后 5 秒关掉了）
+ * - 启动 setInterval 每秒调用 tick()
+ * - 按钮图标变为暂停符号 ⏸
+ */
+function startTimer() {
+  if (STATE.intervalId) return;    // 防止重复启动
+  STATE.running = true;
+  STATE.paused = false;
+
+  // 恢复环的平滑过渡（可能被 tick 最后 5 秒关掉了）
+  el.ring.style.transition = 'stroke-dashoffset 1s linear, stroke 0.4s ease';
+
+  STATE.intervalId = setInterval(tick, 1000);  // 每秒触发
+  el.btnIcon.textContent = '⏸';
+}
+
+/*
+ * pauseTimer() —— 暂停计时
+ *
+ * - 用 clearInterval 停止计时器
+ * - running 和 paused 状态更新
+ * - 按钮图标变回播放符号 ▶
+ */
+function pauseTimer() {
+  if (!STATE.intervalId) return;   // 没有在运行就什么都不做
+  clearInterval(STATE.intervalId);
+  STATE.intervalId = null;
+  STATE.running = false;
+  STATE.paused = true;
+  el.btnIcon.textContent = '▶';
+}
+
+/*
+ * resetTimer() —— 重置当前 session
+ *
+ * - 停止计时（如果在运行）
+ * - 根据当前模式从设置面板读取时长，重置 timeLeft 和 totalTime
+ * - 使用较短的 transition 快速回弹进度环
+ */
+function resetTimer() {
+  if (STATE.intervalId) {
+    clearInterval(STATE.intervalId);
+    STATE.intervalId = null;
+  }
+  STATE.running = false;
+  STATE.paused = false;
+
+  // 从设置面板读取各模式时长
+  const durations = getDurations();
+  if (STATE.mode === 'work') {
+    STATE.timeLeft = durations.work;
+  } else if (STATE.mode === 'short-break') {
+    STATE.timeLeft = durations.short;
+  } else {
+    STATE.timeLeft = durations.long;
+  }
+  STATE.totalTime = STATE.timeLeft;
+
+  el.btnIcon.textContent = '▶';
+  // 重置时用 0.4s 快速过渡（而非运行时 1s），视觉更干脆
+  el.ring.style.transition = 'stroke-dashoffset 0.4s ease, stroke 0.4s ease';
+  updateDisplay();
+}
+
+/*
+ * getDurations() —— 从设置面板的输入框读取各模式时长（单位：秒）
+ * 如果输入框为空或无效，回退到默认值。
+ */
+function getDurations() {
+  return {
+    work:  parseInt(el.workDuration.value)  * 60 || 25 * 60,   // 默认 25 分钟
+    short: parseInt(el.shortDuration.value) * 60 || 5 * 60,    // 默认 5 分钟
+    long:  parseInt(el.longDuration.value)  * 60 || 15 * 60,   // 默认 15 分钟
+  };
+}
+
+/*
+ * getLongInterval() —— 读取长休息间隔设置
+ * 默认值 4，即每完成 4 个专注 session 后进入一次长休息。
+ */
+function getLongInterval() {
+  return parseInt(el.longInterval.value) || 4;
+}
+
+/*
+ * ================================================================
+ *  第四部分：番茄钟会话流程控制
+ * ================================================================
+ *
+ *  状态机转换图：
+ *
+ *     ┌──────────┐    计时结束     ┌─────────────┐
+ *     │   专注    │ ──────────────→ │   短休息     │（未满 N 轮）
+ *     │  (work)   │                │(short-break) │
+ *     └──────────┘                └──────┬──────┘
+ *          ↑                             │ 计时结束
+ *          │                             ↓
+ *          │                   ┌─────────────┐
+ *          │←───────────────────│   专注 (新)   │
+ *          │   计时结束          └─────────────┘
+ *          │
+ *     ┌──────────┐    计时结束     ┌─────────────┐
+ *     │   专注    │ ──────────────→ │   长休息     │（满 N 轮）
+ *     │  (work)   │                │(long-break)  │
+ *     └──────────┘                └──────┬──────┘
+ *          ↑                             │ 计时结束
+ *          │                             ↓
+ *          │                   ┌─────────────┐
+ *          │←───────────────────│   专注 (新)   │（completedSessions 归零）
+ *                                └─────────────┘
+ *
+ *  核心规则：
+ *    1. 专注结束 → 判断 completedSessions 是否是长休息间隔的整数倍
+ *       - 是 → 长休息
+ *       - 否 → 短休息
+ *    2. 任何休息结束 → 回到专注模式
+ *    3. 每次专注结束 completedSessions++，休息结束不增加
+ */
+
+function finishSession() {
+  // ---- 第一步：停止计时器 ----
+  clearInterval(STATE.intervalId);
+  STATE.intervalId = null;
+  STATE.running = false;
+  STATE.paused = false;
+  STATE.timeLeft = 0;
+  updateDisplay();
+  el.btnIcon.textContent = '▶';
+
+  // ---- 第二步：播放提示音 ----
+  playChime();
+
+  // ---- 第三步：判断下一个模式 ----
+  if (STATE.mode === 'work') {
+    // 刚完成了一个专注 session
+    STATE.completedSessions++;
+    updateSessionDots();
+
+    const interval = getLongInterval();
+    if (STATE.completedSessions % interval === 0) {
+      // 满 N 轮 → 长休息
+      // 注意：长休息结束后进入专注，但 completedSessions 不清零
+      // 所以 completedSessions 会持续累积，% interval 判断正确
+      switchMode('long-break');
+    } else {
+      // 未满 N 轮 → 短休息
+      switchMode('short-break');
+    }
+  } else {
+    // 刚完成了一个休息（短或长）→ 回到专注模式
+    switchMode('work');
+  }
+
+  // ---- 第四步：发送桌面通知 ----
+  notifySessionEnd();
+}
+
+/*
+ * switchMode(mode) —— 切换到指定模式
+ *
+ * 被以下场景调用：
+ *   1. finishSession() 自动切换
+ *   2. 用户点击模式标签手动切换
+ *   3. 键盘快捷键 1/2/3
+ *
+ * 做的事情：更新 STATE.mode → 读取对应时长 → 刷新所有 UI → 重置进度环
+ */
+function switchMode(mode) {
+  STATE.mode = mode;
+  const durations = getDurations();
+
+  if (mode === 'work') {
+    STATE.timeLeft = durations.work;
+  } else if (mode === 'short-break') {
+    STATE.timeLeft = durations.short;
+  } else {
+    STATE.timeLeft = durations.long;
+  }
+
+  STATE.totalTime = STATE.timeLeft;
+  updateModeUI();       // 更新模式标签、状态文字、按钮颜色、环颜色
+  updateSessionDots();  // 更新底部进度圆点
+  updateDisplay();      // 更新时间数字和环
+  // 模式切换时用快速过渡（0.4s），而非运行时的 1s 平滑过渡
+  el.ring.style.transition = 'stroke-dashoffset 0.4s ease, stroke 0.4s ease';
+}
+
+/*
+ * ================================================================
+ *  第五部分：音频提示（Web Audio API）
+ * ================================================================
+ *
+ *  使用 Web Audio API 合成提示音，无需加载外部音频文件。
+ *  播放一个上行 C 大三和弦分解：C5 → E5 → G5（do-mi-sol）
+ *  每个音相隔 150ms 依次响起，听起来像悦耳的提示铃。
+ *
+ *  AudioContext 采用延迟初始化：
+ *  只在第一次 playChime() 调用时创建，避免浏览器自动播放限制。
+ *  现代浏览器要求 AudioContext 必须在用户手势之后创建/恢复。
+ */
+function playChime() {
+  try {
+    // 延迟创建 AudioContext（首次调用时）
+    if (!STATE.audioCtx) {
+      STATE.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    const ctx = STATE.audioCtx;
+
+    const now = ctx.currentTime;                 // AudioContext 内部时钟（秒）
+    const notes = [523.25, 659.25, 783.99];     // C5, E5, G5 频率（Hz）
+
+    /*
+     * 每个音符的播放流程：
+     *   1. 创建 OscillatorNode（振荡器）→ 产生特定频率的正弦波
+     *   2. 创建 GainNode（增益节点）→ 控制音量包络
+     *   3. 设置音量包络：瞬间起音 → 指数衰减到几乎无声
+     *   4. 连接：振荡器 → 增益 → 音频输出
+     *   5. 在指定时间开始和停止
+     */
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator();         // 振荡器：产生声音
+      const gain = ctx.createGain();              // 增益：控制音量
+
+      osc.type = 'sine';                          // 正弦波，音色纯净
+      osc.frequency.value = freq;                 // 设置频率
+
+      // 音量包络：起音在 now + i*0.15 秒，峰值 0.3
+      gain.gain.setValueAtTime(0.3, now + i * 0.15);
+      // 指数衰减到 0.01（几乎无声），持续 0.4 秒
+      gain.gain.exponentialRampToValueAtTime(0.01, now + i * 0.15 + 0.4);
+
+      // 连接音频节点链
+      osc.connect(gain);
+      gain.connect(ctx.destination);              // destination = 扬声器
+
+      // 在预定的时间播放和停止
+      osc.start(now + i * 0.15);                  // 依次延迟 150ms 起奏
+      osc.stop(now + i * 0.15 + 0.5);             // 每个音符持续 0.5 秒
+    });
+  } catch (e) {
+    // 静默处理音频错误（如浏览器不支持、AudioContext 被阻止等）
+  }
+}
+
+/*
+ * ================================================================
+ *  第六部分：桌面通知（Notification API）
+ * ================================================================
+ */
+
+/*
+ * requestNotificationPermission() —— 请求浏览器通知权限
+ * 只在权限状态为 'default'（用户尚未做出选择）时弹出系统权限对话框。
+ * 如果用户已授权（'granted'）或已拒绝（'denied'），则不做任何事。
+ */
+function requestNotificationPermission() {
+  if ('Notification' in window && Notification.permission === 'default') {
+    Notification.requestPermission();
+  }
+}
+
+/*
+ * notifySessionEnd() —— session 结束时发送桌面通知
+ * 根据当前模式显示不同的标题和提示语。
+ * silent: true 表示不播放系统通知音（我们有自己的音频提示）。
+ */
+function notifySessionEnd() {
+  // 浏览器不支持 Notification 或用户未授权 → 跳过
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+
+  const messages = {
+    work:          { title: '🍅 专注时间结束！',   body: '太棒了，休息一下吧～' },
+    'short-break': { title: '☕ 短休息结束',       body: '准备好继续下一轮专注了吗？' },
+    'long-break':  { title: '🌿 长休息结束',       body: '精力充沛，开始新的番茄循环吧！' },
+  };
+  const msg = messages[STATE.mode] || messages.work;
+  new Notification(msg.title, { body: msg.body, icon: '🍅', silent: true });
+}
+
+/*
+ * ================================================================
+ *  第七部分：用户事件处理
+ * ================================================================
+ */
+
+// ---- 开始/暂停按钮 ----
+// 点击时根据 running 状态决定启动还是暂停
+el.btnStart.addEventListener('click', () => {
+  if (STATE.running) {
+    pauseTimer();
+  } else {
+    startTimer();
+  }
+});
+
+// ---- 重置按钮 ----
+el.btnReset.addEventListener('click', resetTimer);
+
+// ---- 跳过按钮 ----
+// 直接触发 finishSession，相当于"我提前结束了当前 session"
+el.btnSkip.addEventListener('click', () => {
+  finishSession();
+});
+
+// ---- 设置齿轮按钮 ----
+// 切换 .open 类，触发 CSS transition 展开/折叠动画
+el.btnSettings.addEventListener('click', () => {
+  el.btnSettings.classList.toggle('open');
+  el.settingsPanel.classList.toggle('open');
+});
+
+// ---- 模式标签点击 ----
+el.modeTabs.forEach(tab => {
+  tab.addEventListener('click', () => {
+    const mode = tab.dataset.mode;
+    if (mode === STATE.mode) return;    // 点击当前模式，不做任何事
+
+    // 如果计时器正在运行或暂停，先停止
+    // 这样切换模式后不会残留旧计时器
+    if (STATE.running || STATE.paused) {
+      if (STATE.intervalId) {
+        clearInterval(STATE.intervalId);
+        STATE.intervalId = null;
+      }
+      STATE.running = false;
+      STATE.paused = false;
+      el.btnIcon.textContent = '▶';
+    }
+    switchMode(mode);
+  });
+});
+
+// ---- 设置面板输入框变更 ----
+// 当用户修改时长设置后，立即应用到当前 session（重置计时器）
+[el.workDuration, el.shortDuration, el.longDuration, el.longInterval].forEach(input => {
+  input.addEventListener('change', () => {
+    // 如果在运行/暂停状态，先停止
+    if (STATE.running || STATE.paused) {
+      if (STATE.intervalId) {
+        clearInterval(STATE.intervalId);
+        STATE.intervalId = null;
+      }
+      STATE.running = false;
+      STATE.paused = false;
+      el.btnIcon.textContent = '▶';
+    }
+
+    // 根据新设置重算当前 session 时长
+    const durations = getDurations();
+    if (STATE.mode === 'work') {
+      STATE.timeLeft = durations.work;
+    } else if (STATE.mode === 'short-break') {
+      STATE.timeLeft = durations.short;
+    } else {
+      STATE.timeLeft = durations.long;
+    }
+    STATE.totalTime = STATE.timeLeft;
+    updateDisplay();
+
+    // 如果修改了长休息间隔，需要重新生成底部圆点数量
+    if (input === el.longInterval) {
+      renderSessionDots();
+    }
+  });
+});
+
+// ---- 通知权限提示点击 ----
+el.notifyHint.addEventListener('click', () => {
+  requestNotificationPermission();
+  // 根据权限结果更新提示文字
+  if (Notification.permission === 'granted') {
+    el.notifyHint.textContent = '✅ 桌面通知已开启';
+    el.notifyHint.style.textDecoration = 'none';
+    // 2 秒后恢复为普通提示
+    setTimeout(() => {
+      el.notifyHint.textContent = '🔔 桌面通知已开启';
+    }, 2000);
+  } else if (Notification.permission === 'denied') {
+    el.notifyHint.textContent = '❌ 通知已被拒绝，请在浏览器设置中开启';
+  }
+});
+
+// ---- 键盘快捷键 ----
+/*
+ * 快捷键列表：
+ *   空格      → 开始 / 暂停
+ *   R         → 重置当前 session
+ *   S         → 跳过当前 session
+ *   1 / 2 / 3 → 切换到 专注 / 短休息 / 长休息
+ *
+ * 安全检查：如果焦点在 <input> 输入框中，不响应快捷键，
+ * 避免在设置面板输入数字时误触发。
+ */
+document.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT') return;   // 输入框内不响应快捷键
+
+  switch (e.code) {
+    case 'Space':
+      e.preventDefault();                      // 阻止空格键滚动页面的默认行为
+      if (STATE.running) {
+        pauseTimer();
+      } else {
+        startTimer();
+      }
+      break;
+    case 'KeyR':
+      if (!e.ctrlKey && !e.metaKey) {          // 避免与 Ctrl+R（刷新）冲突
+        resetTimer();
+      }
+      break;
+    case 'KeyS':
+      if (!e.ctrlKey && !e.metaKey) {          // 避免与 Ctrl+S（保存）冲突
+        finishSession();
+      }
+      break;
+    case 'Digit1':
+      if (!e.ctrlKey && !e.metaKey) { switchMode('work'); }
+      break;
+    case 'Digit2':
+      if (!e.ctrlKey && !e.metaKey) { switchMode('short-break'); }
+      break;
+    case 'Digit3':
+      if (!e.ctrlKey && !e.metaKey) { switchMode('long-break'); }
+      break;
+  }
+});
+
+/*
+ * ================================================================
+ *  第八部分：会话进度圆点动态渲染
+ * ================================================================
+ */
+
+/*
+ * renderSessionDots() —— 动态生成底部进度圆点
+ *
+ * 为什么需要动态生成？
+ *  用户在设置中修改"长休息间隔"后，圆点数量需要相应变化。
+ *  比如间隔 = 4 时显示 4 个点，间隔 = 6 时显示 6 个点。
+ *
+ * 此函数销毁旧圆点、按新数量创建、并根据 completedSessions 标记状态。
+ */
+function renderSessionDots() {
+  const interval = getLongInterval();
+  el.sessions.innerHTML = '';                  // 清空旧圆点
+
+  for (let i = 0; i < interval; i++) {
+    const dot = document.createElement('div');
+    dot.className = 'session-dot';
+
+    // 已完成：索引小于 completedSessions 的标记为红色实心
+    if (i < STATE.completedSessions) {
+      dot.classList.add('completed');
+    }
+    // 当前进行中：仅在专注或短休息模式下标记
+    // 使用取模运算定位当前轮次对应的圆点
+    if (STATE.mode === 'work' && i === STATE.completedSessions % interval) {
+      dot.classList.add('current');
+    }
+
+    el.sessions.appendChild(dot);
+  }
+}
+
+/*
+ * ================================================================
+ *  第九部分：应用初始化
+ * ================================================================
+ */
+
+function init() {
+  updateModeUI();        // 设置初始模式 UI
+  updateSessionDots();   // 初始化进度圆点
+  updateDisplay();       // 显示初始时间
+
+  // 检查通知权限状态，更新提示文字
+  if ('Notification' in window && Notification.permission === 'granted') {
+    el.notifyHint.textContent = '✅ 桌面通知已开启';
+  }
+}
+
+// ---- 启动 ----
+// 1. 首次渲染圆点（默认 4 个，因为 longInterval 默认值 = 4）
+// 2. 执行初始化
+renderSessionDots();
+init();
+
+/*
+ * ================================================================
+ *  文件结束
+ * ================================================================
+ *
+ *  使用方式：
+ *    双击 pomodoro.html 在浏览器中打开即可使用
+ *
+ *  浏览器兼容性：
+ *    - SVG: 所有现代浏览器支持
+ *    - Web Audio API: Chrome 49+, Firefox 25+, Safari 14+, Edge 12+
+ *    - Notification API: Chrome 20+, Firefox 22+, Safari 7+, Edge 14+
+ *    - CSS 自定义属性: Chrome 49+, Firefox 31+, Safari 9.1+, Edge 15+
+ *
+ *  文件夹结构：
+ *    pomodoro.html  —— 唯一文件，包含 HTML + CSS + JS 全部内容
+ *    （无其他依赖）
+ * ================================================================
+ */
+</script>
+</body>
+</html>
